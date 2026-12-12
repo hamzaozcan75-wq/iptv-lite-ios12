@@ -1,0 +1,30 @@
+# Xcode
+DerivedData/
+build/
+build-*/
+xcuserdata/
+*.xcuserstate
+*.xccheckout
+
+# XcodeGen tarafından üretilir (`xcodegen generate` sonrası)
+IPTVLite.xcodeproj/
+
+# CocoaPods (`pod install` yeniden üretir)
+Pods/
+IPTVLite.xcworkspace/
+
+# Derleme çıktıları
+*.ipa
+*.dSYM.zip
+Payload/
+dist/
+
+# macOS / Windows
+.DS_Store
+Thumbs.db
+
+# Yerel kimlik bilgileri / sertifikalar
+*.p12
+*.mobileprovision
+*.p8
+.env
