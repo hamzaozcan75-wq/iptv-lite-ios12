@@ -45,14 +45,15 @@ final class PlayerPane: UIView {
     private var lastLiveTime: Double = -1
     private var lastLiveTick = Date()
     private var vlcPresented = false
+    private var vlcRetryWorkItem: DispatchWorkItem?
     private weak var host: UIViewController?
 
-    #if MODERN
     private enum PlaybackRoute {
         case avPlayer
         case bundled
     }
 
+    #if MODERN
     // Startup watchdog for VOD streams that never reach playback.
     private var vodStartWorkItem: DispatchWorkItem?
     #endif
@@ -76,6 +77,7 @@ final class PlayerPane: UIView {
         statusObservation?.invalidate()
         videoCheckWorkItem?.cancel()
         reconnectWorkItem?.cancel()
+        vlcRetryWorkItem?.cancel()
         NotificationCenter.default.removeObserver(self)
     }
 
@@ -443,6 +445,8 @@ final class PlayerPane: UIView {
         videoCheckWorkItem = nil
         reconnectWorkItem?.cancel()
         reconnectWorkItem = nil
+        vlcRetryWorkItem?.cancel()
+        vlcRetryWorkItem = nil
 
         #if MODERN
         vodStartWorkItem?.cancel()
@@ -469,22 +473,19 @@ final class PlayerPane: UIView {
         updateFavoriteButtons()
         updateSeekBarVisibility()
 
-        #if MODERN
         if route(for: item) == .bundled {
             startBundled(item: item, url: url, resume: resume)
             return
         }
-        #endif
 
         start(url: url, item: item, resume: resume, isFallback: false)
     }
 
-    #if MODERN
-    /// Current-iOS playback router. AVPlayer stays the first choice for the
-    /// containers it supports (HLS, MP4, MOV). Known AVPlayer-incompatible
-    /// containers go straight to the bundled libVLC engine instead of waiting
-    /// for a failed AVPlayer attempt, which keeps startup fast and avoids
-    /// audio-only playback on older devices.
+    /// AVPlayer stays the first choice for the containers it supports
+    /// (HLS, MP4, MOV). Known AVPlayer-incompatible containers go straight
+    /// to the bundled libVLC engine instead of waiting for a failed AVPlayer
+    /// attempt, which keeps startup fast and avoids audio-only playback on
+    /// older devices. This routing applies to the iOS 12 target as well.
     private func route(for item: MediaItem) -> PlaybackRoute {
         guard let url = item.playURL else { return .avPlayer }
         return route(forURL: url)
@@ -520,7 +521,6 @@ final class PlayerPane: UIView {
         if seconds.isFinite, seconds > 1 { return seconds }
         return currentResume
     }
-    #endif
 
     private func start(url: URL, item: MediaItem, resume: Double, isFallback: Bool) {
         statusObservation?.invalidate()
@@ -535,9 +535,16 @@ final class PlayerPane: UIView {
 
         // Precise duration parsing is only needed for VOD seeking/progress. On
         // live HLS it forces extra playlist parsing on the old iPad for no gain.
-        let asset = AVURLAsset(url: url, options: [
+        var assetOptions: [String: Any] = [
             AVURLAssetPreferPreciseDurationAndTimingKey: item.kind != .live
-        ])
+        ]
+        // M3U providers often require their own User-Agent/Referer headers.
+        // AVURLAsset accepts them through the documented-by-community
+        // HTTP header options key and forwards them to redirects too.
+        if let headers = item.httpHeaders, !headers.isEmpty {
+            assetOptions["AVURLAssetHTTPHeaderFieldsKey"] = headers
+        }
+        let asset = AVURLAsset(url: url, options: assetOptions)
         let playerItem = AVPlayerItem(asset: asset)
         playerItem.preferredForwardBufferDuration = item.kind == .live ? 2.0 : 4.0
         player.replaceCurrentItem(with: playerItem)
@@ -606,7 +613,7 @@ final class PlayerPane: UIView {
                 return
             }
 
-            self.presentVLC(item: item, resume: self.currentResume)
+            self.openVLC(item: item, resume: self.resumePosition(for: item))
         }
         videoCheckWorkItem = work
         DispatchQueue.main.asyncAfter(deadline: .now() + 5.0, execute: work)
@@ -622,19 +629,15 @@ final class PlayerPane: UIView {
            let url = URL(string: fallback) {
             fallbackTried = true
 
-            #if MODERN
             // If the provider's backup address is a raw TS/MKV-style stream,
             // hand it directly to libVLC instead of trying AVPlayer again.
             if route(forURL: url) == .bundled {
                 var fallbackItem = item
                 fallbackItem.url = fallback
                 fallbackItem.fallbackURL = nil
-                if presentVLC(item: fallbackItem,
-                              resume: resumePosition(for: item)) {
-                    return
-                }
+                openVLC(item: fallbackItem, resume: resumePosition(for: item))
+                return
             }
-            #endif
 
             statusLabel.text = "Alternatif adres deneniyor…"
             spinner.startAnimating()
@@ -648,7 +651,7 @@ final class PlayerPane: UIView {
             return
         }
 
-        presentVLC(item: item, resume: currentResume)
+        openVLC(item: item, resume: resumePosition(for: item))
     }
 
     private func scheduleAVReconnect(item: MediaItem) {
@@ -676,6 +679,8 @@ final class PlayerPane: UIView {
         videoCheckWorkItem = nil
         reconnectWorkItem?.cancel()
         reconnectWorkItem = nil
+        vlcRetryWorkItem?.cancel()
+        vlcRetryWorkItem = nil
         player.pause()
         player.replaceCurrentItem(with: nil)
         currentItem = nil
@@ -713,6 +718,9 @@ final class PlayerPane: UIView {
     }
 
     func saveProgress(force: Bool = false) {
+        // While libVLC owns playback the AVPlayer item is gone and must never
+        // write its old timestamp over the position stored by VLC.
+        guard !vlcPresented else { return }
         guard let item = currentItem, item.kind != .live, let playerItem = player.currentItem else { return }
         let seconds = CMTimeGetSeconds(player.currentTime())
         guard seconds.isFinite, seconds > 0 else { return }
@@ -726,7 +734,7 @@ final class PlayerPane: UIView {
     }
 
     private func tick(_ time: CMTime) {
-        guard let item = currentItem else { return }
+        guard !vlcPresented, let item = currentItem else { return }
         if item.kind == .live {
             liveWatchdog(time: time, item: item)
             return
@@ -762,8 +770,8 @@ final class PlayerPane: UIView {
             guard self.player.timeControlStatus == .waitingToPlayAtSpecifiedRate else { return }
             let seconds = self.player.currentTime().seconds
             guard !(seconds.isFinite && seconds > 1) else { return }
-            self.presentVLC(item: item,
-                            resume: self.resumePosition(for: item))
+            self.openVLC(item: item,
+                         resume: self.resumePosition(for: item))
         }
         vodStartWorkItem = work
         DispatchQueue.main.asyncAfter(deadline: .now() + 20, execute: work)
@@ -1010,7 +1018,7 @@ final class PlayerPane: UIView {
             alert.addAction(UIAlertAction(title: "Dahili oynatıcıyla aç", style: .default) { [weak self] _ in
                 guard let self = self, let item = self.currentItem else { return }
                 DispatchQueue.main.asyncAfter(deadline: .now() + 0.4) {
-                    self.presentVLC(item: item, resume: self.currentResume)
+                    self.openVLC(item: item, resume: self.resumePosition(for: item))
                 }
             })
             alert.addAction(UIAlertAction(title: "Tamam", style: .cancel, handler: nil))
@@ -1042,21 +1050,25 @@ final class PlayerPane: UIView {
         guard !vlcPresented, let host = host, host.presentedViewController == nil else {
             return false
         }
-        vlcPresented = true
+        vlcRetryWorkItem?.cancel()
+        vlcRetryWorkItem = nil
         saveProgress(force: true)
+        vlcPresented = true
         player.pause()
         statusObservation?.invalidate()
         spinner.stopAnimating()
         statusLabel.text = "Dahili oynatıcıyla oynatılıyor…"
 
-        #if MODERN
         // Only one engine may hold a pipeline. Releasing the AVPlayer item
-        // before libVLC starts keeps memory and audio output under control.
+        // before libVLC starts keeps memory and audio output under control and
+        // stops the stale AVPlayer timestamp from overwriting the progress
+        // that libVLC saves when it is closed. This is required on iOS 12 too.
         videoCheckWorkItem?.cancel()
         videoCheckWorkItem = nil
         reconnectWorkItem?.cancel()
         reconnectWorkItem = nil
         player.replaceCurrentItem(with: nil)
+        #if MODERN
         vodStartWorkItem?.cancel()
         vodStartWorkItem = nil
         #endif
@@ -1074,6 +1086,35 @@ final class PlayerPane: UIView {
         return true
     }
 
+    /// Opens the libVLC fallback when the host is free. If another controller
+    /// is still on screen (alert, popover or full-screen player), retries
+    /// briefly instead of leaving the pane stuck in a loading state; reports a
+    /// visible failure when VLC cannot be presented at all.
+    private func openVLC(item: MediaItem, resume: Double, attempt: Int = 0) {
+        guard currentItem?.key == item.key, !vlcPresented else { return }
+        if presentVLC(item: item, resume: resume) { return }
+
+        guard let host = host else {
+            spinner.stopAnimating()
+            statusLabel.text = "Dahili oynatıcı açılamadı."
+            return
+        }
+        if host.presentedViewController != nil, attempt < 20 {
+            let work = DispatchWorkItem { [weak self] in
+                guard let self = self else { return }
+                self.vlcRetryWorkItem = nil
+                self.openVLC(item: item, resume: resume, attempt: attempt + 1)
+            }
+            vlcRetryWorkItem?.cancel()
+            vlcRetryWorkItem = work
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.5, execute: work)
+            return
+        }
+
+        spinner.stopAnimating()
+        statusLabel.text = "Dahili oynatıcı açılamadı. Lütfen tekrar deneyin."
+    }
+
     // MARK: - Errors
 
     private func showError(_ message: String, item: MediaItem? = nil) {
@@ -1086,7 +1127,7 @@ final class PlayerPane: UIView {
             alert.addAction(UIAlertAction(title: "Dahili oynatıcıyla dene", style: .default) { [weak self] _ in
                 guard let self = self else { return }
                 DispatchQueue.main.asyncAfter(deadline: .now() + 0.4) {
-                    self.presentVLC(item: item, resume: self.currentResume)
+                    self.openVLC(item: item, resume: self.resumePosition(for: item))
                 }
             })
         }

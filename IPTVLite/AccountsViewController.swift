@@ -18,10 +18,15 @@ final class AccountsViewController: UIViewController, UITableViewDataSource, UIT
         view.backgroundColor = Theme.background
         title = "IPTV Lite"
 
-        navigationItem.leftBarButtonItem = UIBarButtonItem(title: "Hakkında",
-                                                           style: .plain,
-                                                           target: self,
-                                                           action: #selector(aboutTapped))
+        let aboutItem = UIBarButtonItem(title: "Hakkında",
+                                        style: .plain,
+                                        target: self,
+                                        action: #selector(aboutTapped))
+        let storageItem = UIBarButtonItem(title: "Depolama",
+                                          style: .plain,
+                                          target: self,
+                                          action: #selector(storageTapped))
+        navigationItem.leftBarButtonItems = [storageItem, aboutItem]
         let addButton = UIBarButtonItem(barButtonSystemItem: .add,
                                         target: self,
                                         action: #selector(addTapped))
@@ -163,6 +168,10 @@ final class AccountsViewController: UIViewController, UITableViewDataSource, UIT
         navigationController?.pushViewController(AboutViewController(), animated: true)
     }
 
+    @objc private func storageTapped() {
+        navigationController?.pushViewController(StorageViewController(), animated: true)
+    }
+
     @objc private func openFavorites() {
         openLibrary(mode: .favorites)
     }
@@ -255,7 +264,57 @@ final class AccountsViewController: UIViewController, UITableViewDataSource, UIT
             self.editAccount(account)
         }
         edit.backgroundColor = Theme.accent
-        return UISwipeActionsConfiguration(actions: [edit])
+        var actions: [UIContextualAction] = [edit]
+        if account.mode == .xtream {
+            let info = UIContextualAction(style: .normal, title: "Bilgi") { _, _, done in
+                done(true)
+                self.showAccountInfo(account)
+            }
+            info.backgroundColor = Theme.violet
+            actions.append(info)
+        }
+        return UISwipeActionsConfiguration(actions: actions)
+    }
+
+    private func showAccountInfo(_ account: Account) {
+        let loading = UIAlertController(title: "Hesap bilgileri",
+                                        message: "\(account.name) için bilgiler alınıyor…",
+                                        preferredStyle: .alert)
+        present(loading, animated: true, completion: nil)
+
+        DispatchQueue.global(qos: .userInitiated).async {
+            let result: Result<XtreamAccountInfo, Error>
+            do {
+                result = .success(try XtreamAPI(account: account).accountInfo())
+            } catch {
+                result = .failure(error)
+            }
+            DispatchQueue.main.async { [weak self] in
+                guard let self = self else { return }
+                let visible = self.viewIfLoaded?.window != nil
+                let finish = {
+                    guard visible, self.presentedViewController == nil else { return }
+                    let alert: UIAlertController
+                    switch result {
+                    case .success(let info):
+                        alert = UIAlertController(title: account.name,
+                                                  message: info.summary,
+                                                  preferredStyle: .alert)
+                    case .failure(let error):
+                        alert = UIAlertController(title: "Hesap bilgileri alınamadı",
+                                                  message: error.localizedDescription,
+                                                  preferredStyle: .alert)
+                    }
+                    alert.addAction(UIAlertAction(title: "Tamam", style: .default, handler: nil))
+                    self.present(alert, animated: true, completion: nil)
+                }
+                if self.presentedViewController === loading {
+                    loading.dismiss(animated: true, completion: finish)
+                } else {
+                    finish()
+                }
+            }
+        }
     }
 
     func tableView(_ tableView: UITableView, didEndEditingRowAt indexPath: IndexPath?) {

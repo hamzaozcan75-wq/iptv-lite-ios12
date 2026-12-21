@@ -13,6 +13,8 @@ final class ImageLoader {
     private let cache = NSCache<NSString, UIImage>()
     private let session: URLSession
     private let maxPixelSize: CGFloat = 128
+    private let lock = NSLock()
+    private var pending: [String: [(UIImage?) -> Void]] = [:]
 
     private init() {
         let config = URLSessionConfiguration.default
@@ -42,19 +44,46 @@ final class ImageLoader {
             return
         }
 
+        // Coalesce concurrent requests for the same URL. Fast scrolling used
+        // to start several identical downloads before the first one finished.
+        lock.lock()
+        if pending[value] != nil {
+            pending[value]?.append(completion)
+            lock.unlock()
+            return
+        }
+        pending[value] = [completion]
+        lock.unlock()
+
         let task = session.dataTask(with: url) { [weak self] data, _, _ in
             guard let self = self else { return }
             let image = data.flatMap { self.downsample($0) }
             if let image = image {
                 self.cache.setObject(image, forKey: key, cost: self.cost(of: image))
             }
-            DispatchQueue.main.async { completion(image) }
+            self.lock.lock()
+            let waiters = self.pending.removeValue(forKey: value) ?? []
+            self.lock.unlock()
+            DispatchQueue.main.async {
+                waiters.forEach { $0(image) }
+            }
         }
         task.resume()
     }
 
-    func clear() {
+    /// Called on memory warnings: release decoded thumbnails without dropping
+    /// the on-disk URL cache that makes scrolling back fast.
+    func clearMemory() {
         cache.removeAllObjects()
+    }
+
+    /// Bytes currently used by the on-disk logo URL cache.
+    var diskCacheBytes: Int64 {
+        return Int64(session.configuration.urlCache?.currentDiskUsage ?? 0)
+    }
+
+    func clear() {
+        clearMemory()
         session.configuration.urlCache?.removeAllCachedResponses()
     }
 

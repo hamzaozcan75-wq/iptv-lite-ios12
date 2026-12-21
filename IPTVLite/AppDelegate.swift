@@ -22,8 +22,8 @@ final class AppDelegate: UIResponder, UIApplicationDelegate {
 
     func applicationDidReceiveMemoryWarning(_ application: UIApplication) {
         // Drop decoded thumbnails first; they are the largest reclaimable
-        // blocks on the old 1 GB iPad.
-        ImageLoader.shared.clear()
+        // blocks on the old 1 GB iPad. Keep the disk URL cache.
+        ImageLoader.shared.clearMemory()
     }
 
     private func styleAppearance() {

@@ -2,10 +2,78 @@ import Foundation
 
 struct APIError: LocalizedError {
     let message: String
+    /// Temporary network/server failures can be retried before a large M3U
+    /// fallback download is started.
+    let isTransient: Bool
+
+    init(message: String, isTransient: Bool = false) {
+        self.message = message
+        self.isTransient = isTransient
+    }
+
     var errorDescription: String? { return message }
 }
 
+/// Subscription details returned by Xtream's `player_api.php` without an
+/// `action` parameter.
+struct XtreamAccountInfo: Equatable {
+    var username: String
+    var status: String
+    var expiresAt: Date?
+    var isTrial: Bool
+    var activeConnections: Int?
+    var maxConnections: Int?
+    var serverPort: String?
+
+    var isBlocked: Bool {
+        let value = status.lowercased()
+        return value == "disabled" || value == "expired" || value == "banned"
+    }
+
+    var statusText: String {
+        switch status.lowercased() {
+        case "active": return "Aktif"
+        case "disabled": return "Devre dışı"
+        case "expired": return "Süresi dolmuş"
+        case "banned": return "Yasaklanmış"
+        case "": return "Bilinmiyor"
+        default: return status
+        }
+    }
+
+    var summary: String {
+        var lines: [String] = []
+        if !username.isEmpty { lines.append("Kullanıcı: \(username)") }
+        lines.append("Durum: \(statusText)\(isTrial ? " (deneme)" : "")")
+        if let expiresAt = expiresAt {
+            lines.append("Bitiş: \(XtreamAccountInfo.dateFormatter.string(from: expiresAt))")
+        } else {
+            lines.append("Bitiş: Sınırsız / belirtilmedi")
+        }
+        if let maxConnections = maxConnections {
+            let active = activeConnections.map { "\($0)" } ?? "?"
+            lines.append("Bağlantı: \(active)/\(maxConnections)")
+        } else if let activeConnections = activeConnections {
+            lines.append("Aktif bağlantı: \(activeConnections)")
+        }
+        if let port = serverPort, !port.isEmpty {
+            lines.append("Sunucu portu: \(port)")
+        }
+        return lines.joined(separator: "\n")
+    }
+
+    private static let dateFormatter: DateFormatter = {
+        let formatter = DateFormatter()
+        formatter.locale = Locale(identifier: "tr_TR")
+        formatter.dateFormat = "dd.MM.yyyy HH:mm"
+        return formatter
+    }()
+}
+
 struct XtreamAPI {
+    /// Upper bound for a single API JSON response. Panels with huge catalogs
+    /// are rejected before the response is decoded into memory.
+    static let maxResponseBytes: Int64 = 64 * 1024 * 1024
     #if MODERN
     // No 60k cap on modern devices; load every stream the provider returns.
     static let maxItems = Int.max
@@ -70,12 +138,46 @@ struct XtreamAPI {
 
     // MARK: - Loading
 
+    func accountInfo() throws -> XtreamAccountInfo {
+        let object = try json(apiURL(""))
+        guard let dictionary = object as? [String: Any] else {
+            throw APIError(message: "Hesap bilgisi okunamadı.")
+        }
+        guard let user = dictionary["user_info"] as? [String: Any] else {
+            if let message = dictionary["message"] as? String, !message.isEmpty {
+                throw APIError(message: message)
+            }
+            throw APIError(message: "Sunucu hesap bilgisi döndürmedi.")
+        }
+        if let auth = XtreamAPI.int(user["auth"]), auth == 0 {
+            throw APIError(message: "Giriş başarısız. Kullanıcı adı ve şifreyi kontrol edin.")
+        }
+
+        let username = str(user["username"])
+        let status = str(user["status"])
+        let expiresAt = XtreamAPI.timestamp(user["exp_date"])
+        let server = dictionary["server_info"] as? [String: Any]
+        let port = str(server?["port"])
+        return XtreamAccountInfo(
+            username: username.isEmpty ? account.username : username,
+            status: status,
+            expiresAt: expiresAt,
+            isTrial: bool(user["is_trial"]),
+            activeConnections: XtreamAPI.int(user["active_cons"]),
+            maxConnections: XtreamAPI.int(user["max_connections"]),
+            serverPort: port.isEmpty ? nil : port)
+    }
+
     func testConnection() throws -> String {
+        let info = try accountInfo()
+        if info.isBlocked {
+            throw APIError(message: "Hesap durumu: \(info.statusText).\n\(info.summary)")
+        }
         let categories = try loadCategories(kind: .live)
         if categories.isEmpty {
             _ = try rows("get_live_streams")
         }
-        return "Bağlantı başarılı. \(categories.count) canlı kategori bulundu."
+        return "Bağlantı başarılı. \(categories.count) canlı kategori bulundu.\n\(info.summary)"
     }
 
     func load(kind: MediaKind) throws -> LoadedCatalog {
@@ -264,7 +366,7 @@ struct XtreamAPI {
         if let list = object as? [[String: Any]] { return list }
         if let dictionary = object as? [String: Any] {
             if let user = dictionary["user_info"] as? [String: Any],
-               let auth = user["auth"] as? NSNumber, auth.intValue == 0 {
+               let auth = XtreamAPI.int(user["auth"]), auth == 0 {
                 throw APIError(message: "Giriş başarısız. Kullanıcı adı ve şifreyi kontrol edin.")
             }
             if let list = dictionary["data"] as? [[String: Any]] { return list }
@@ -282,6 +384,11 @@ struct XtreamAPI {
         }
     }
 
+    private final class DownloadState {
+        var outcome: Result<Data, Error>?
+        var statusCode = 0
+    }
+
     private func fetch(_ url: URL) throws -> Data {
         var request = URLRequest(url: url)
         request.timeoutInterval = timeout
@@ -289,46 +396,85 @@ struct XtreamAPI {
         request.setValue("gzip, deflate", forHTTPHeaderField: "Accept-Encoding")
 
         let semaphore = DispatchSemaphore(value: 0)
-        var result: Result<Data, Error>?
-        var statusCode = 0
+        let state = DownloadState()
 
-        let task = URLSession.shared.dataTask(with: request) { data, response, error in
-            if let error = error {
-                result = .failure(error)
-            } else if let http = response as? HTTPURLResponse {
-                statusCode = http.statusCode
-                if http.statusCode >= 400 {
-                    result = .failure(APIError(message: XtreamAPI.httpMessage(http.statusCode)))
-                } else {
-                    result = .success(data ?? Data())
+        // Download to a temporary file first so a huge JSON response cannot
+        // fill RAM while it is being received. The size cap is enforced before
+        // the file is read into memory for JSON decoding.
+        let task = URLSession.shared.downloadTask(with: request) { temporaryURL, response, error in
+            defer {
+                if let temporaryURL = temporaryURL {
+                    try? FileManager.default.removeItem(at: temporaryURL)
                 }
-            } else {
-                result = .success(data ?? Data())
+                semaphore.signal()
             }
-            semaphore.signal()
+            if let error = error {
+                state.outcome = .failure(error)
+                return
+            }
+            guard let http = response as? HTTPURLResponse else {
+                guard let temporaryURL = temporaryURL else {
+                    state.outcome = .success(Data())
+                    return
+                }
+                do {
+                    state.outcome = .success(try XtreamAPI.readResponse(at: temporaryURL))
+                } catch {
+                    state.outcome = .failure(error)
+                }
+                return
+            }
+            state.statusCode = http.statusCode
+            if http.statusCode >= 400 {
+                state.outcome = .failure(APIError(
+                    message: XtreamAPI.httpMessage(http.statusCode),
+                    isTransient: XtreamAPI.transientStatus(http.statusCode)))
+                return
+            }
+            guard let temporaryURL = temporaryURL else {
+                state.outcome = .success(Data())
+                return
+            }
+            do {
+                state.outcome = .success(try XtreamAPI.readResponse(at: temporaryURL))
+            } catch {
+                state.outcome = .failure(error)
+            }
         }
         task.resume()
 
-        if semaphore.wait(timeout: .now() + timeout + 5) == .timedOut {
+        if semaphore.wait(timeout: .now() + timeout + 15) == .timedOut {
             task.cancel()
-            throw APIError(message: "Sunucu zamanında yanıt vermedi. Bağlantınızı kontrol edin.")
+            throw APIError(message: "Sunucu zamanında yanıt vermedi. Bağlantınızı kontrol edin.",
+                           isTransient: true)
         }
-        guard let outcome = result else {
-            throw APIError(message: "Sunucudan yanıt alınamadı.")
+        guard let outcome = state.outcome else {
+            throw APIError(message: "Sunucudan yanıt alınamadı.", isTransient: true)
         }
         switch outcome {
         case .failure(let error):
             if let api = error as? APIError { throw api }
-            throw APIError(message: "Bağlantı hatası: \(error.localizedDescription)")
+            throw APIError(message: "Bağlantı hatası: \(error.localizedDescription)",
+                           isTransient: true)
         case .success(let data):
             if data.isEmpty {
-                if statusCode == 458 {
+                if state.statusCode == 458 {
                     throw APIError(message: XtreamAPI.httpMessage(458))
                 }
-                throw APIError(message: "Sunucu boş yanıt gönderdi.")
+                throw APIError(message: "Sunucu boş yanıt gönderdi.", isTransient: true)
             }
             return data
         }
+    }
+
+    private static func readResponse(at url: URL) throws -> Data {
+        let attributes = try? FileManager.default.attributesOfItem(atPath: url.path)
+        let size = (attributes?[.size] as? NSNumber)?.int64Value ?? 0
+        if size > maxResponseBytes {
+            let limit = maxResponseBytes / (1024 * 1024)
+            throw APIError(message: "Sunucu yanıtı çok büyük (en fazla \(limit) MB desteklenir).")
+        }
+        return try Data(contentsOf: url, options: .mappedIfSafe)
     }
 
     // MARK: - Helpers
@@ -345,6 +491,42 @@ struct XtreamAPI {
         if let string = value as? String { return string }
         if let number = value as? NSNumber { return number.stringValue }
         return ""
+    }
+
+    private func bool(_ value: Any?) -> Bool {
+        if let number = value as? NSNumber { return number.boolValue }
+        if let string = value as? String {
+            let lower = string.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+            return lower == "1" || lower == "true" || lower == "yes"
+        }
+        return false
+    }
+
+    private static func int(_ value: Any?) -> Int? {
+        if let number = value as? NSNumber { return number.intValue }
+        if let string = value as? String {
+            let trimmed = string.trimmingCharacters(in: .whitespacesAndNewlines)
+            return trimmed.isEmpty ? nil : Int(trimmed)
+        }
+        return nil
+    }
+
+    private static func timestamp(_ value: Any?) -> Date? {
+        let raw: String
+        if let string = value as? String {
+            raw = string.trimmingCharacters(in: .whitespacesAndNewlines)
+        } else if let number = value as? NSNumber {
+            raw = number.stringValue
+        } else {
+            return nil
+        }
+        guard !raw.isEmpty, raw.lowercased() != "null", raw != "0" else { return nil }
+        guard let seconds = TimeInterval(raw), seconds > 0 else { return nil }
+        return Date(timeIntervalSince1970: seconds)
+    }
+
+    private static func transientStatus(_ code: Int) -> Bool {
+        return code >= 500 || code == 408 || code == 429
     }
 
     private static func countedCategories(_ categories: [Category],

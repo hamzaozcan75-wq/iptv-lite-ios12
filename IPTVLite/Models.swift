@@ -185,6 +185,10 @@ struct MediaItem: Codable, Equatable {
     var episode: Int?
     var duration: Double?
     var added: Date
+    /// Provider-supplied HTTP headers parsed from M3U `#EXTVLCOPT`,
+    /// `#KODIPROP` or `#EXTHTTP` directives (User-Agent / Referer / Origin /
+    /// Cookie). Optional so older cached catalogs still decode.
+    var httpHeaders: [String: String]? = nil
 
     var isSeriesIndex: Bool {
         return kind == .series && seriesID != nil && season == nil

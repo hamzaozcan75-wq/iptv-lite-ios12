@@ -15,6 +15,7 @@ final class AccountEditorViewController: UIViewController, UITextFieldDelegate {
     private let m3uBox = UIStackView()
     private let xtreamBox = UIStackView()
     private let testButton = UIButton(type: .system)
+    private let infoButton = UIButton(type: .system)
     private let statusLabel = makeLabel("", size: 12, color: Theme.textSecondary)
 
     init(account: Account?) {
@@ -74,6 +75,12 @@ final class AccountEditorViewController: UIViewController, UITextFieldDelegate {
         testButton.contentHorizontalAlignment = .left
         testButton.addTarget(self, action: #selector(testTapped), for: .touchUpInside)
 
+        infoButton.setTitle("Abonelik bilgilerini getir", for: .normal)
+        infoButton.setTitleColor(Theme.accent, for: .normal)
+        infoButton.titleLabel?.font = Theme.font(14, weight: .semibold)
+        infoButton.contentHorizontalAlignment = .left
+        infoButton.addTarget(self, action: #selector(infoTapped), for: .touchUpInside)
+
         statusLabel.numberOfLines = 0
     }
 
@@ -114,7 +121,7 @@ final class AccountEditorViewController: UIViewController, UITextFieldDelegate {
         m3uBox.spacing = 8
         m3uBox.addArrangedSubview(formLabel("M3U liste adresi"))
         m3uBox.addArrangedSubview(m3uField)
-        let m3uHint = makeLabel("İnternet adresi (http/https). get.php adresleri de kabul edilir.",
+        let m3uHint = makeLabel("İnternet adresi (get.php adresleri de kabul edilir). HTTPS önerilir; HTTP kullanılırsa liste adresi şifresiz iletilir.",
                                 size: 11, color: Theme.textFaint)
         m3uHint.numberOfLines = 0
         m3uBox.addArrangedSubview(m3uHint)
@@ -128,7 +135,8 @@ final class AccountEditorViewController: UIViewController, UITextFieldDelegate {
         xtreamBox.addArrangedSubview(userField)
         xtreamBox.addArrangedSubview(formLabel("Şifre"))
         xtreamBox.addArrangedSubview(passwordField)
-        let xtreamHint = makeLabel("Sunucu adresi genellikle http://host:port biçimindedir.",
+        xtreamBox.addArrangedSubview(infoButton)
+        let xtreamHint = makeLabel("Sunucu adresi genellikle https://host:port veya http://host:port biçimindedir. HTTP seçilirse kullanıcı adı ve şifre şifresiz iletilir; mümkünse HTTPS kullanın.",
                                    size: 11, color: Theme.textFaint)
         xtreamHint.numberOfLines = 0
         xtreamBox.addArrangedSubview(xtreamHint)
@@ -138,7 +146,7 @@ final class AccountEditorViewController: UIViewController, UITextFieldDelegate {
         stack.addArrangedSubview(statusLabel)
         stack.setCustomSpacing(22, after: statusLabel)
 
-        let note = makeLabel("Hesap bilgileri yalnızca bu iPad'de saklanır. Şifreler sağlayıcıya bağlanmak için kullanılır.",
+        let note = makeLabel("Hesap bilgileri bu iPad'de saklanır; şifreler iOS Keychain'de tutulur ve yalnızca sağlayıcıya bağlanmak için kullanılır.",
                              size: 11, color: Theme.textFaint)
         note.numberOfLines = 0
         stack.addArrangedSubview(note)
@@ -174,12 +182,50 @@ final class AccountEditorViewController: UIViewController, UITextFieldDelegate {
     @objc private func saveTapped() {
         dismissKeyboard()
         guard let account = validatedAccount() else { return }
-        if original == nil {
-            Store.shared.addAccount(account)
-        } else {
-            Store.shared.updateAccount(account)
+        confirmInsecureIfNeeded(account) { [weak self] in
+            guard let self = self else { return }
+            if self.original == nil {
+                Store.shared.addAccount(account)
+            } else {
+                Store.shared.updateAccount(account)
+            }
+            self.dismiss(animated: true, completion: nil)
         }
-        dismiss(animated: true, completion: nil)
+    }
+
+    private func isInsecure(_ account: Account) -> Bool {
+        let raw = account.mode == .xtream ? account.server : account.m3uURL
+        let value = AccountEditor.normalizedURL(raw)
+        return URL(string: value)?.scheme?.lowercased() == "http"
+    }
+
+    private func confirmInsecureIfNeeded(_ account: Account, proceed: @escaping () -> Void) {
+        guard isInsecure(account) else {
+            proceed()
+            return
+        }
+        let raw = account.mode == .xtream ? account.server : account.m3uURL
+        let host = AccountEditor.host(raw)
+        let detail: String
+        switch account.mode {
+        case .xtream:
+            detail = "Kullanıcı adı ve şifre şifresiz iletilecek."
+        case .m3u:
+            detail = "Liste adresi ve içindeki hesap bilgileri şifresiz iletilecek."
+        }
+        let alert = UIAlertController(title: "Şifresiz HTTP bağlantısı",
+                                      message: "\(host) adresi HTTP kullanıyor. \(detail) Mümkünse HTTPS adresi kullanın.",
+                                      preferredStyle: .alert)
+        alert.addAction(UIAlertAction(title: "Vazgeç", style: .cancel, handler: nil))
+        alert.addAction(UIAlertAction(title: "HTTP ile devam et", style: .destructive) { _ in
+            proceed()
+        })
+        present(alert, animated: true, completion: nil)
+    }
+
+    private func insecureSuffix(for account: Account, leadingNewline: Bool = true) -> String {
+        guard isInsecure(account) else { return "" }
+        return (leadingNewline ? "\n" : "") + "Uyarı: HTTP bağlantısı şifresiz."
     }
 
     private func validatedAccount() -> Account? {
@@ -248,6 +294,7 @@ final class AccountEditorViewController: UIViewController, UITextFieldDelegate {
         dismissKeyboard()
         guard let account = validatedAccount() else { return }
         testButton.isEnabled = false
+        infoButton.isEnabled = false
         statusLabel.textColor = Theme.textSecondary
         statusLabel.text = "Bağlantı deneniyor…"
 
@@ -255,25 +302,59 @@ final class AccountEditorViewController: UIViewController, UITextFieldDelegate {
             DispatchQueue.global(qos: .userInitiated).async {
                 do {
                     let result = try XtreamAPI(account: account).testConnection()
-                    DispatchQueue.main.async {
+                    DispatchQueue.main.async { [weak self] in
+                        guard let self = self else { return }
                         self.statusLabel.textColor = Theme.success
-                        self.statusLabel.text = result
+                        self.statusLabel.text = result + self.insecureSuffix(for: account)
                         self.testButton.isEnabled = true
+                        self.infoButton.isEnabled = true
                     }
                 } catch {
-                    DispatchQueue.main.async {
+                    DispatchQueue.main.async { [weak self] in
+                        guard let self = self else { return }
                         self.statusLabel.textColor = Theme.danger
                         self.statusLabel.text = error.localizedDescription
                         self.testButton.isEnabled = true
+                        self.infoButton.isEnabled = true
                     }
                 }
             }
         } else {
-            testM3U(account.m3uURL)
+            testM3U(account.m3uURL, insecure: isInsecure(account))
         }
     }
 
-    private func testM3U(_ raw: String) {
+    @objc private func infoTapped() {
+        dismissKeyboard()
+        guard let account = validatedAccount(), account.mode == .xtream else { return }
+        testButton.isEnabled = false
+        infoButton.isEnabled = false
+        statusLabel.textColor = Theme.textSecondary
+        statusLabel.text = "Abonelik bilgileri alınıyor…"
+
+        DispatchQueue.global(qos: .userInitiated).async {
+            do {
+                let info = try XtreamAPI(account: account).accountInfo()
+                DispatchQueue.main.async { [weak self] in
+                    guard let self = self else { return }
+                    self.statusLabel.textColor = Theme.success
+                    self.statusLabel.text = info.summary + self.insecureSuffix(for: account)
+                    self.testButton.isEnabled = true
+                    self.infoButton.isEnabled = true
+                }
+            } catch {
+                DispatchQueue.main.async { [weak self] in
+                    guard let self = self else { return }
+                    self.statusLabel.textColor = Theme.danger
+                    self.statusLabel.text = error.localizedDescription
+                    self.testButton.isEnabled = true
+                    self.infoButton.isEnabled = true
+                }
+            }
+        }
+    }
+
+    private func testM3U(_ raw: String, insecure: Bool = false) {
         guard let url = URL(string: AccountEditor.normalizedURL(raw)) else {
             statusLabel.textColor = Theme.danger
             statusLabel.text = "Adres geçersiz."
@@ -284,8 +365,9 @@ final class AccountEditorViewController: UIViewController, UITextFieldDelegate {
         request.httpMethod = "HEAD"
         request.timeoutInterval = 20
         request.setValue("IPTVLite/1.0 (iPad; iOS 12)", forHTTPHeaderField: "User-Agent")
-        URLSession.shared.dataTask(with: request) { data, response, error in
+        URLSession.shared.dataTask(with: request) { [weak self] _, response, error in
             DispatchQueue.main.async {
+                guard let self = self else { return }
                 self.testButton.isEnabled = true
                 if let error = error {
                     self.statusLabel.textColor = Theme.danger
@@ -293,12 +375,13 @@ final class AccountEditorViewController: UIViewController, UITextFieldDelegate {
                     return
                 }
                 let code = (response as? HTTPURLResponse)?.statusCode ?? 0
+                let suffix = insecure ? "\nUyarı: HTTP bağlantısı şifresiz." : ""
                 if code == 405 || code == 403 {
                     self.statusLabel.textColor = Theme.success
-                    self.statusLabel.text = "Adres yanıt veriyor (HTTP \(code)). Listeyi açınca tam kontrol yapılır."
+                    self.statusLabel.text = "Adres yanıt veriyor (HTTP \(code)). Listeyi açınca tam kontrol yapılır." + suffix
                 } else if code >= 200 && code < 400 {
                     self.statusLabel.textColor = Theme.success
-                    self.statusLabel.text = "Adres yanıt veriyor (HTTP \(code))."
+                    self.statusLabel.text = "Adres yanıt veriyor (HTTP \(code))." + suffix
                 } else {
                     self.statusLabel.textColor = Theme.danger
                     self.statusLabel.text = "Sunucu HTTP \(code) döndü."

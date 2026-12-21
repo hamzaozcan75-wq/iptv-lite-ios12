@@ -473,7 +473,7 @@ final class CatalogViewController: UIViewController, UITableViewDataSource, UITa
         if let xtream = xtream {
             do {
                 let api = XtreamAPI(account: xtream)
-                let catalog = try api.load(kind: kind)
+                let catalog = try loadXtreamCatalog(api: api, kind: kind, retriesLeft: 1)
                 if account.mode == .m3u, catalog.items.isEmpty {
                     // A get.php URL that answers the API with an empty list is
                     // not a usable Xtream panel; parse the playlist instead.
@@ -485,11 +485,41 @@ final class CatalogViewController: UIViewController, UITableViewDataSource, UITa
                                             warning: catalog.warning))
             } catch {
                 guard account.mode == .m3u else { return .failure(error) }
-                // API unavailable: fall back to the playlist below.
+                // API unavailable: tell the user and fall back to the playlist.
+                let fallback = loadM3UOutcome(account: account, kind: kind)
+                switch fallback {
+                case .success(let value):
+                    let note = "Xtream API kullanılamadı; M3U listesi kullanıldı. (\(error.localizedDescription))"
+                    let warning = [value.warning, note].compactMap { $0 }.joined(separator: " ")
+                    return .success(LoadOutcome(catalogs: value.catalogs,
+                                                counts: value.counts,
+                                                warning: warning.isEmpty ? nil : warning))
+                case .failure:
+                    return fallback
+                }
             }
         }
 
         return loadM3UOutcome(account: account, kind: kind)
+    }
+
+    /// Transient network/server errors get one automatic retry before an M3U
+    /// account falls back to downloading the whole playlist. Auth errors and
+    /// empty panels fail immediately.
+    private func loadXtreamCatalog(api: XtreamAPI,
+                                   kind: MediaKind,
+                                   retriesLeft: Int) throws -> LoadedCatalog {
+        do {
+            return try api.load(kind: kind)
+        } catch {
+            if retriesLeft > 0,
+               let apiError = error as? APIError,
+               apiError.isTransient {
+                Thread.sleep(forTimeInterval: 0.8)
+                return try loadXtreamCatalog(api: api, kind: kind, retriesLeft: retriesLeft - 1)
+            }
+            throw error
+        }
     }
 
     private func loadM3UOutcome(account: Account, kind: MediaKind) -> Result<LoadOutcome, Error> {
@@ -572,27 +602,36 @@ final class CatalogViewController: UIViewController, UITableViewDataSource, UITa
     @discardableResult
     private func showCachedIfAvailable(kind: MediaKind) -> Bool {
         #if MODERN
-        if let cached = Store.shared.cachedCatalog(accountID: account.id, kind: kind) {
+        if let cached = Store.shared.cachedCatalog(accountID: account.id, kind: kind),
+           !cached.items.isEmpty {
             if kind == currentKind {
                 loaded = [kind: cached]
                 apply(catalog: cached, warning: nil)
             }
             return true
         }
-        // An unreadable cache must not leave the screen empty forever. Drop it
-        // so autoLoad performs the one allowed first fetch.
+        // An unreadable or empty cache must not leave the screen empty
+        // forever. Drop it so autoLoad performs the one allowed first fetch.
         if Store.shared.catalogCacheExists(accountID: account.id, kind: kind) {
             Store.shared.removeCatalogCache(accountID: account.id, kind: kind)
         }
         return false
         #else
-        guard let cached = Store.shared.cachedCatalog(accountID: account.id, kind: kind),
-              !cached.items.isEmpty else { return false }
-        if kind == currentKind {
-            loaded = [kind: cached]
-            apply(catalog: cached, warning: nil)
+        if let cached = Store.shared.cachedCatalog(accountID: account.id, kind: kind),
+           !cached.items.isEmpty {
+            if kind == currentKind {
+                loaded = [kind: cached]
+                apply(catalog: cached, warning: nil)
+            }
+            return true
         }
-        return true
+        // An unreadable or empty cache must not look "fresh" based on its
+        // modification date and block the automatic reload. Drop it so
+        // autoLoad starts a network load instead of leaving an empty screen.
+        if Store.shared.catalogCacheExists(accountID: account.id, kind: kind) {
+            Store.shared.removeCatalogCache(accountID: account.id, kind: kind)
+        }
+        return false
         #endif
     }
 

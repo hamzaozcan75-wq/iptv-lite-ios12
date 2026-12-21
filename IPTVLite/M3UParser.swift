@@ -20,6 +20,7 @@ final class M3UParser {
     private var pendingName: String?
     private var pendingGroup = ""
     private var pendingLogo: String?
+    private var pendingHeaders: [String: String] = [:]
     private var hlsVariant: URL?
     private var expectVariant = false
     private var isMediaPlaylist = false
@@ -127,6 +128,18 @@ final class M3UParser {
             pendingGroup = String(line.dropFirst(8)).trimmingCharacters(in: .whitespacesAndNewlines)
             return
         }
+        if line.hasPrefix("#EXTVLCOPT:") {
+            parseExtVLCOpt(String(line.dropFirst("#EXTVLCOPT:".count)))
+            return
+        }
+        if line.hasPrefix("#KODIPROP:") {
+            parseKodiProp(String(line.dropFirst("#KODIPROP:".count)))
+            return
+        }
+        if line.hasPrefix("#EXTHTTP:") {
+            parseExtHTTP(String(line.dropFirst("#EXTHTTP:".count)))
+            return
+        }
         if line.hasPrefix("#EXT-X-TARGETDURATION") || line.hasPrefix("#EXT-X-MEDIA-SEQUENCE") {
             isMediaPlaylist = true
             return
@@ -167,7 +180,7 @@ final class M3UParser {
             fallback = resolved.absoluteString
         }
         append(name: name, group: group, logo: pendingLogo, url: primary,
-               fallback: fallback, kind: kind)
+               fallback: fallback, kind: kind, headers: pendingHeaders)
         resetPending()
     }
 
@@ -176,7 +189,8 @@ final class M3UParser {
                         logo: String?,
                         url: URL,
                         fallback: String?,
-                        kind: MediaKind) {
+                        kind: MediaKind,
+                        headers: [String: String] = [:]) {
         guard total < M3UParser.maxItems else {
             stopped = true
             return
@@ -196,7 +210,8 @@ final class M3UParser {
             season: nil,
             episode: nil,
             duration: nil,
-            added: Date())
+            added: Date(),
+            httpHeaders: headers.isEmpty ? nil : headers)
         batch.append(item)
         total += 1
         if batch.count >= 500 {
@@ -215,6 +230,88 @@ final class M3UParser {
         pendingName = nil
         pendingGroup = ""
         pendingLogo = nil
+        pendingHeaders.removeAll(keepingCapacity: true)
+    }
+
+    // MARK: - Provider HTTP headers
+
+    /// Handles `#EXTVLCOPT:http-user-agent=...`, `http-referrer=...` and the
+    /// common equivalents. Headers stay attached to the next stream URL and
+    /// are cleared after it is consumed.
+    private func parseExtVLCOpt(_ raw: String) {
+        let text = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard let separator = text.firstIndex(of: "=") else { return }
+        let key = String(text[text.startIndex..<separator])
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+            .lowercased()
+        let value = String(text[text.index(after: separator)...])
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        switch key {
+        case "http-user-agent":
+            setPendingHeader(name: "User-Agent", value: value)
+        case "http-referrer", "http-referer":
+            setPendingHeader(name: "Referer", value: value)
+        case "http-origin":
+            setPendingHeader(name: "Origin", value: value)
+        case "http-cookie":
+            setPendingHeader(name: "Cookie", value: value)
+        default:
+            break
+        }
+    }
+
+    /// Kodi panels commonly emit
+    /// `#KODIPROP:inputstream.adaptive.stream_headers=User-Agent=...&Referer=...`.
+    private func parseKodiProp(_ raw: String) {
+        let text = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard let separator = text.firstIndex(of: "=") else { return }
+        let key = String(text[text.startIndex..<separator]).lowercased()
+        guard key == "inputstream.adaptive.stream_headers" ||
+            key == "inputstream.adaptive.common_headers" else { return }
+        let value = String(text[text.index(after: separator)...])
+        for pair in value.split(separator: "&") {
+            let part = String(pair)
+            guard let equals = part.firstIndex(of: "=") else { continue }
+            let name = String(part[part.startIndex..<equals])
+                .trimmingCharacters(in: .whitespacesAndNewlines)
+            let rawValue = String(part[part.index(after: equals)...])
+            let decoded = rawValue.removingPercentEncoding ?? rawValue
+            setPendingHeader(name: name, value: decoded)
+        }
+    }
+
+    /// `#EXTHTTP:{"User-Agent":"...","Referer":"..."}` JSON form.
+    private func parseExtHTTP(_ raw: String) {
+        let text = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard let data = text.data(using: .utf8),
+              let object = try? JSONSerialization.jsonObject(with: data, options: []),
+              let dictionary = object as? [String: Any] else { return }
+        for (name, value) in dictionary {
+            if let string = value as? String {
+                setPendingHeader(name: name, value: string)
+            }
+        }
+    }
+
+    private func setPendingHeader(name: String, value: String) {
+        let key = name.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        let canonical: String
+        switch key {
+        case "user-agent", "user_agent":
+            canonical = "User-Agent"
+        case "referer", "referrer", "http-referrer", "http-referer":
+            canonical = "Referer"
+        case "origin":
+            canonical = "Origin"
+        case "cookie":
+            canonical = "Cookie"
+        default:
+            return
+        }
+        let trimmed = value.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty, trimmed.count <= 2048,
+              !trimmed.contains("\r"), !trimmed.contains("\n") else { return }
+        pendingHeaders[canonical] = trimmed
     }
 
     // MARK: - Parsing helpers

@@ -73,18 +73,18 @@ final class Store {
             previous.server != account.server ||
             previous.username != account.username ||
             previous.password != account.password {
-            removeCatalogCaches(accountID: account.id)
-            try? fileManager.removeItem(at: cacheFile(for: account))
+            clearAccountCache(accountID: account.id)
+            resetCatalogStats(for: index)
         }
         saveAccounts()
     }
 
     func deleteAccount(_ id: UUID) {
         accounts.removeAll { $0.id == id }
+        KeychainStore.removePassword(for: id)
         favorites.removeAll { $0.item.accountID == id }
         progress = progress.filter { $0.value.item.accountID != id }
-        removeCatalogCaches(accountID: id)
-        try? fileManager.removeItem(at: cacheDirectory.appendingPathComponent("m3u-\(id.uuidString).m3u"))
+        clearAccountCache(accountID: id)
         saveAccounts()
         saveFavorites()
         saveProgress()
@@ -336,7 +336,7 @@ final class Store {
     /// Bumping this version invalidates every catalog written by an older
     /// parser. The M3U type-classification fix and the Xtream upgrade change
     /// the category set, so stale caches must not be shown after an update.
-    private static let catalogCacheVersion = 2
+    private static let catalogCacheVersion = 3
 
     func catalogCacheFile(accountID: UUID, kind: MediaKind) -> URL {
         return cacheDirectory.appendingPathComponent(
@@ -347,7 +347,7 @@ final class Store {
         autoreleasepool {
             guard let data = try? JSONEncoder().encode(catalog) else { return }
             try? data.write(to: catalogCacheFile(accountID: accountID, kind: kind),
-                            options: .atomic)
+                            options: [.atomic, .completeFileProtectionUntilFirstUserAuthentication])
         }
     }
 
@@ -397,15 +397,82 @@ final class Store {
         }
     }
 
-    private func removeCatalogCaches(accountID: UUID) {
-        let prefix = "catalog-v\(Store.catalogCacheVersion)-\(accountID.uuidString)-"
+    /// Removes only the cached catalogs and downloaded M3U file of one
+    /// account. Favorites and watch progress are stored separately.
+    func clearAccountCache(accountID: UUID) {
+        let m3uName = "m3u-\(accountID.uuidString).m3u"
+        let idMarker = "-\(accountID.uuidString)-"
         guard let files = try? fileManager.contentsOfDirectory(at: cacheDirectory,
                                                                includingPropertiesForKeys: nil) else {
             return
         }
-        for file in files where file.lastPathComponent.hasPrefix(prefix) {
-            try? fileManager.removeItem(at: file)
+        for file in files {
+            let name = file.lastPathComponent
+            if name == m3uName || name.contains(idMarker) {
+                try? fileManager.removeItem(at: file)
+            }
         }
+    }
+
+    /// Clears one account's cached catalogs and downloaded playlist and
+    /// resets its stored counts so the next open downloads fresh data.
+    func resetAccountCache(accountID: UUID) {
+        clearAccountCache(accountID: accountID)
+        guard let index = accounts.firstIndex(where: { $0.id == accountID }) else { return }
+        resetCatalogStats(for: index)
+        saveAccounts()
+    }
+
+    /// Size in bytes of the downloaded playlist and cached catalogs belonging
+    /// to one account.
+    func accountCacheBytes(accountID: UUID) -> Int64 {
+        let m3uName = "m3u-\(accountID.uuidString).m3u"
+        let idMarker = "-\(accountID.uuidString)-"
+        guard let files = try? fileManager.contentsOfDirectory(at: cacheDirectory,
+                                                               includingPropertiesForKeys: [.fileSizeKey]) else {
+            return 0
+        }
+        var total: Int64 = 0
+        for file in files {
+            let name = file.lastPathComponent
+            guard name == m3uName || name.contains(idMarker) else { continue }
+            total += fileBytes(file)
+        }
+        return total
+    }
+
+    /// Total size in bytes of all files in the cache directory.
+    func cacheBytes() -> Int64 {
+        guard let files = try? fileManager.contentsOfDirectory(at: cacheDirectory,
+                                                               includingPropertiesForKeys: [.fileSizeKey]) else {
+            return 0
+        }
+        var total: Int64 = 0
+        for file in files { total += fileBytes(file) }
+        return total
+    }
+
+    /// Clears every cached catalog and playlist and resets the stored account
+    /// counts so the next open downloads fresh data.
+    func resetAllCatalogCaches() {
+        clearCache()
+        for index in accounts.indices {
+            resetCatalogStats(for: index)
+        }
+        saveAccounts()
+    }
+
+    private func resetCatalogStats(for index: Int) {
+        accounts[index].liveCount = -1
+        accounts[index].movieCount = -1
+        accounts[index].seriesCount = -1
+        accounts[index].statsUpdated = nil
+    }
+
+    private func fileBytes(_ url: URL) -> Int64 {
+        guard let values = try? url.resourceValues(forKeys: [.fileSizeKey]),
+              let size = values.fileSize else { return 0 }
+        return Int64(size)
     }
 
     // MARK: - Persistence
@@ -413,6 +480,7 @@ final class Store {
     private func load() {
         accounts = decode([Account].self, from: accountsURL) ?? []
         accounts.sort { $0.sortIndex < $1.sortIndex }
+        migratePasswordsToKeychain()
 
         favoriteLists = decode([FavoriteList].self, from: favoriteListsURL) ?? []
         if favoriteLists.isEmpty {
@@ -444,9 +512,57 @@ final class Store {
         progress = map
     }
 
+    /// Moves plaintext passwords found in older accounts.json files into the
+    /// Keychain and keeps the in-memory accounts hydrated for API requests.
+    private func migratePasswordsToKeychain() {
+        var needsRewrite = false
+        for index in accounts.indices {
+            let id = accounts[index].id
+            let stored = KeychainStore.password(for: id)
+            let jsonPassword = accounts[index].password
+            if let stored = stored {
+                accounts[index].password = stored
+                if !jsonPassword.isEmpty { needsRewrite = true }
+            } else if !jsonPassword.isEmpty,
+                      KeychainStore.setPassword(jsonPassword, for: id) {
+                needsRewrite = true
+            }
+        }
+        if needsRewrite {
+            encode(sanitizedAccountsForDisk(), to: accountsURL)
+        }
+    }
+
+    /// Returns account copies with empty passwords for JSON persistence,
+    /// syncing each password to the Keychain first.
+    private func sanitizedAccountsForDisk() -> [Account] {
+        return accounts.map { account in
+            var copy = account
+            let stored = KeychainStore.password(for: account.id)
+            if account.password.isEmpty {
+                // Only M3U accounts legitimately have no password. For an
+                // Xtream account an empty in-memory value can mean the Keychain
+                // was still locked at launch, so never erase it here.
+                if account.mode == .m3u, stored != nil {
+                    KeychainStore.removePassword(for: account.id)
+                }
+                copy.password = ""
+            } else if stored == account.password {
+                copy.password = ""
+            } else if KeychainStore.setPassword(account.password, for: account.id) {
+                copy.password = ""
+            } else {
+                // Keep the password in the file-protected JSON if the Keychain
+                // rejects the write, instead of silently losing it.
+                copy.password = account.password
+            }
+            return copy
+        }
+    }
+
     private func saveAccounts() {
         for index in accounts.indices { accounts[index].sortIndex = index }
-        encode(accounts, to: accountsURL)
+        encode(sanitizedAccountsForDisk(), to: accountsURL)
         NotificationCenter.default.post(name: .accountsChanged, object: nil)
     }
 
@@ -471,7 +587,8 @@ final class Store {
 
     private func encode<T: Encodable>(_ value: T, to url: URL) {
         guard let data = try? JSONEncoder().encode(value) else { return }
-        try? data.write(to: url, options: .atomic)
+        try? data.write(to: url,
+                        options: [.atomic, .completeFileProtectionUntilFirstUserAuthentication])
     }
 
     private func decode<T: Decodable>(_ type: T.Type, from url: URL) -> T? {

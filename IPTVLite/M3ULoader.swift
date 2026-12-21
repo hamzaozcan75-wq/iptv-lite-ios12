@@ -114,6 +114,11 @@ enum M3ULoader {
                     try? fileManager.removeItem(at: cacheURL)
                 }
                 try fileManager.copyItem(at: temporaryURL, to: cacheURL)
+                // The playlist URL often embeds account credentials; protect
+                // the cached copy like the other app data files.
+                try? fileManager.setAttributes(
+                    [.protectionKey: FileProtectionType.completeUntilFirstUserAuthentication],
+                    ofItemAtPath: cacheURL.path)
                 let attributes = try? fileManager.attributesOfItem(atPath: cacheURL.path)
                 let size = (attributes?[.size] as? NSNumber)?.intValue ?? 0
                 guard size > 0 else {

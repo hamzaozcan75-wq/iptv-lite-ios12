@@ -378,9 +378,28 @@ final class VLCPlayerViewController: UIViewController, VLCMediaPlayerDelegate, U
         media.addOption(":live-caching=1500")
         media.addOption(":clock-jitter=0")
         media.addOption(":clock-synchro=0")
+        applyHeaders(to: media)
         player.media = media
         player.play()
         activateAudioSession()
+    }
+
+    /// Forwards M3U provider headers to libVLC so channels that require a
+    /// specific User-Agent or Referer open in the bundled fallback too.
+    private func applyHeaders(to media: VLCMedia) {
+        guard let headers = item.httpHeaders, !headers.isEmpty else { return }
+        if let agent = headers["User-Agent"] {
+            media.addOption(":http-user-agent=\(agent)")
+        }
+        if let referer = headers["Referer"] {
+            media.addOption(":http-referrer=\(referer)")
+        }
+        if let origin = headers["Origin"] {
+            media.addOption(":http-origin=\(origin)")
+        }
+        if let cookie = headers["Cookie"] {
+            media.addOption(":http-cookie=\(cookie)")
+        }
     }
 
     private func scheduleReconnect() {
