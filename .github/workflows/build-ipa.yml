@@ -17,7 +17,7 @@ jobs:
   build:
     name: Build IPTVLite (iOS 12, unsigned)
     runs-on: macos-15
-    timeout-minutes: 45
+    timeout-minutes: 60
 
     steps:
       - name: Checkout
@@ -27,6 +27,15 @@ jobs:
         run: |
           sudo xcode-select -s /Applications/Xcode_16.2.app/Contents/Developer
           xcodebuild -version
+
+      # macOS 15 runner'larında Xcode 16.2 ile birlikte gelen iOS 18.2
+      # simulator runtime'ı önceden kurulu değildir; ibtool storyboard
+      # derlemesi bu platformu ister (aksi halde "iOS 18.2 Platform Not
+      # Installed" hatası verir). Platformu derlemeden önce indirip kur.
+      - name: Install iOS 18.2 platform
+        run: |
+          xcodebuild -downloadPlatform iOS -buildVersion 18.2
+          xcrun simctl list runtimes
 
       - name: Install XcodeGen
         run: |
